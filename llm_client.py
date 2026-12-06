@@ -121,7 +121,7 @@ class OllamaClient:
             response = requests.post(
                 url,
                 json=payload,
-                timeout=120,
+                timeout=300,
             )
 
             response.raise_for_status()
@@ -153,7 +153,7 @@ class OllamaClient:
                 f"Ошибка: {error}"
             ) from error
 
-        except (KeyError, ValueError) as error:
+        except (KeyError, ValueError, TypeError) as error:
             logger.exception("Некорректный ответ Ollama")
             raise RuntimeError(
                 f"Ollama вернула ответ в неожиданном формате: {error}"

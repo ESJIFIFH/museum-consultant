@@ -18,6 +18,7 @@ import prompts
 from contracts import Chunk
 from llm_client import build_client
 from mcp_client import MCPTools
+from pathlib import Path
 
 log = logging.getLogger(__name__)
 
@@ -86,7 +87,10 @@ class Orchestrator:
     }
 
     def __init__(self):
-        self.tools = MCPTools()
+        self.tools = MCPTools(
+    server_script=str(Path(__file__).parent / "mcp_proxy_server.py"),
+    timeout=240.0,
+)
         self.llm = build_client()
         memory.create_schema()
         self._state: dict[str, str] = {}
