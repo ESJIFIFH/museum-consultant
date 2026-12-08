@@ -46,9 +46,12 @@ if "history" not in st.session_state:
 orchestrator = get_orchestrator()
 
 # TODO (П6): замените заголовок и подсказку на свои
-st.title("Справочный ассистент")
-st.caption("Отвечает по загруженной базе знаний и ссылается на источники.")
-
+st.title("Музейный консультант")
+st.caption(
+    "Интеллектуальный помощник по музейным коллекциям. "
+    "Отвечает на вопросы по каталогам и описаниям музейных предметов "
+    "с указанием источников."
+)
 # Готовая часть, не убирать: на офлайн-заглушке ответы выглядят осмысленно,
 # и без плашки это легко принять за работающую систему — в том числе на защите.
 if config.LLM_BACKEND == "fake":
@@ -71,7 +74,9 @@ for role, content in st.session_state.history:
     with st.chat_message(role):
         st.markdown(content)
 
-if question := st.chat_input("Задайте вопрос по базе знаний"):
+if question := st.chat_input(
+    "Задайте вопрос о музейном предмете, его авторе, истории или характеристиках..."
+):
     st.session_state.history.append(("user", question))
     with st.chat_message("user"):
         st.markdown(question)
