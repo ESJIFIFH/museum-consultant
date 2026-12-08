@@ -1,43 +1,11 @@
+
 """
-finops.py — стоимость владения системой и эффект оптимизаций.
+finops.py — измерение токенов, времени и оценка TCO (П8).
 
-ПРАКТИКА 8. Что делает студент:
-  1. заполнить PRICE_INPUT_PER_1M и PRICE_OUTPUT_PER_1M в config.py — из тарифов провайдера
-  2. estimate_tco() — расчёт стоимости на сценарий нагрузки, заданный преподавателем
-  3. провести одну оптимизацию из Л8 и повторить замер
+Для Ollama используются реальные prompt_eval_count, eval_count
+и total_duration из ответа локального сервера.
 
-Готово: measure_dialog() — прогон эталонного диалога со снятием расхода токенов,
-и compare() — печать отчёта до/после.
-
-Критерии приёмки:
-  - замер сделан на реальных вызовах модели, а не оценкой на глаз
-  - расход разделён на вход и выход: они тарифицируются по-разному
-  - TCO посчитан на сценарий преподавателя, допущения выписаны явно
-  - оптимизация даёт измеримый эффект, показанный числом до и после
-  - названа цена оптимизации: что именно ухудшилось
-  - отрицательный результат с объяснением засчитывается
-
-Откуда берутся числа. Оркестратор накапливает расход по каждому вызову в
-orchestrator.usage — отдельно вход и отдельно выход. Это не оценка, а то, что
-реально ушло в модель, поэтому расчёт воспроизводим и проверяем на ревью.
-
-Что оптимизировать (Л8):
-  - обрезка окна памяти: MEMORY_WINDOW в config.py — прямо режет вход
-  - прунинг истории в SQLite: старые сессии не должны копиться вечно
-  - кэширование контекста: повторяющиеся системные блоки не пересылать заново
-  - квантование локальной модели INT8/INT4 — если считаете на Ollama
-
-У каждой из них есть цена. Короче окно памяти — хуже связность диалога.
-Кэш — риск устаревших ответов. Агрессивнее квантование — ниже качество генерации.
-Назвать эту цену обязательно: оптимизация без названной цены не засчитывается.
-
-Два замера делаются двумя запусками, а не одним: оптимизация меняет config.py,
-и «до» с «после» в одном процессе не снять. Первый запуск снимает базовый замер
-и сохраняет его в data/finops_baseline.json, второй — сравнивает с ним.
-
-Запуск:
-    python finops.py            # первый раз — замер «до», второй — «после» и сравнение
-    python finops.py --reset    # забыть замер «до» и начать заново
+Сценарий преподавателя: 500 диалогов в сутки, 8 реплик в диалоге.
 """
 
 import json
@@ -47,18 +15,19 @@ from dataclasses import asdict, dataclass
 import config
 from orchestrator import Orchestrator
 
-# Замер «до» переживает перезапуск: оптимизация меняет config.py, поэтому
-# оба замера в одном процессе не сделать. Первый прогон сохраняет базовый
-# замер сюда, второй — сравнивает с ним.
+
 BASELINE = config.DATA_DIR / "finops_baseline.json"
 
-# Эталонный диалог: одинаковый до и после оптимизации, иначе замеры несравнимы.
-# ЗАМЕНИТЕ на вопросы своего домена, но потом не меняйте между двумя прогонами.
+# Эталонный диалог. Не менять между замерами «до» и «после».
 REFERENCE_DIALOG = [
-    "ЗАМЕНИТЕ: первый вопрос по вашему домену",
-    "ЗАМЕНИТЕ: уточняющий вопрос, опирающийся на первый ответ",
-    "ЗАМЕНИТЕ: вопрос из другого раздела базы знаний",
+    "Из какого материала изготовлен «Портрет юноши в золотом венке»?",
+    "А в какой стране был создан этот портрет?",
+    "Какой материал указан для «Статуи царя Аменемхета III»?",
 ]
+
+# Сценарий нагрузки преподавателя.
+DIALOGS_PER_DAY = 500
+TURNS_PER_DIALOG = 8
 
 
 @dataclass
@@ -68,124 +37,328 @@ class Measurement:
     turns: int
     prompt_tokens: int
     completion_tokens: int
+    generation_seconds: float
+    token_count_method: str
 
     @property
     def total_tokens(self) -> int:
         return self.prompt_tokens + self.completion_tokens
 
     @property
-    def cost(self) -> float:
-        """Стоимость самого замера в рублях."""
-        return (self.prompt_tokens / 1_000_000 * config.PRICE_INPUT_PER_1M
-                + self.completion_tokens / 1_000_000 * config.PRICE_OUTPUT_PER_1M)
+    def token_cost(self) -> float:
+        """Стоимость токенов в рублях. Для локального Ollama тарифы нулевые."""
+        return (
+            self.prompt_tokens / 1_000_000 * config.PRICE_INPUT_PER_1M
+            + self.completion_tokens / 1_000_000 * config.PRICE_OUTPUT_PER_1M
+        )
 
 
 def save_baseline(measurement: Measurement) -> None:
-    """Сохранить замер «до» на диск. Готово, менять не нужно."""
+    """Сохранить базовый замер."""
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
-    BASELINE.write_text(json.dumps(asdict(measurement), ensure_ascii=False, indent=2),
-                        encoding="utf-8")
+    BASELINE.write_text(
+        json.dumps(asdict(measurement), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
 
 
 def load_baseline() -> Measurement | None:
-    """Прочитать замер «до», если он был сделан раньше. Готово, менять не нужно."""
+    """Загрузить базовый замер."""
     if not BASELINE.exists():
         return None
-    return Measurement(**json.loads(BASELINE.read_text(encoding="utf-8")))
+
+    data = json.loads(BASELINE.read_text(encoding="utf-8"))
+    return Measurement(**data)
 
 
-def measure_dialog(label: str, questions: list[str] | None = None) -> Measurement:
-    """Прогнать эталонный диалог и снять расход токенов. Готово, менять не нужно."""
+def measure_dialog(
+    label: str,
+    questions: list[str] | None = None,
+) -> Measurement:
+    """Выполнить эталонный диалог и собрать реальные показатели Ollama."""
     questions = questions or REFERENCE_DIALOG
+
     orchestrator = Orchestrator()
     session_id = f"finops:{label}"
 
     try:
         for question in questions:
             orchestrator.handle(session_id, question)
+
         usage = orchestrator.usage
+
+        prompt_tokens = sum(
+            int(item.get("prompt_tokens") or 0)
+            for item in usage
+        )
+        completion_tokens = sum(
+            int(item.get("completion_tokens") or 0)
+            for item in usage
+        )
+
+        generation_seconds = sum(
+            float(item.get("total_duration_ns") or 0) / 1_000_000_000
+            for item in usage
+        )
+
+        methods = sorted({
+            item.get("token_count_method", "unknown")
+            for item in usage
+        })
+
         return Measurement(
             label=label,
             turns=len(usage),
-            prompt_tokens=sum(u["prompt_tokens"] for u in usage),
-            completion_tokens=sum(u["completion_tokens"] for u in usage),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            generation_seconds=generation_seconds,
+            token_count_method=", ".join(methods) if methods else "unknown",
         )
+
     finally:
         orchestrator.reset(session_id)
         orchestrator.close()
 
 
-def estimate_tco(measurement: Measurement, dialogs_per_day: int,
-                 turns_per_dialog: int) -> dict:
-    """Стоимость владения на сценарий нагрузки, заданный преподавателем.
-
-    Верните словарь с ключами: "per_dialog", "per_day", "per_month", "per_year".
-
-    Ход рассуждения: из замера известна стоимость turns реплик. Приведите её к
-    одной реплике, умножьте на turns_per_dialog, потом на dialogs_per_day, потом
-    на 30 и на 365.
-
-    Две ловушки. Первая: расход на реплику не постоянен — с ростом истории диалога
-    вход растёт, поэтому средняя по замеру занижает длинные диалоги. Отметьте это
-    как допущение. Вторая: считайте вход и выход раздельно до самого конца, их
-    цены отличаются в разы, и усреднение искажает результат.
+def estimate_tco(
+    measurement: Measurement,
+    dialogs_per_day: int,
+    turns_per_dialog: int,
+) -> dict:
     """
-    raise NotImplementedError("П8: реализуйте расчёт TCO")
+    Рассчитать прогноз на один диалог, сутки, 30 дней и 365 дней.
+
+    Средний расход одной измеренной реплики умножается на число реплик
+    в расчётном диалоге. Входные и выходные токены считаются раздельно.
+
+    Для локальной модели дополнительно оцениваются время генерации
+    и энергопотребление, если в config.py заданы соответствующие параметры.
+    """
+    if measurement.turns <= 0:
+        raise ValueError("В замере нет выполненных реплик.")
+
+    if dialogs_per_day < 0 or turns_per_dialog < 0:
+        raise ValueError("Количество диалогов и реплик не может быть отрицательным.")
+
+    average_input = measurement.prompt_tokens / measurement.turns
+    average_output = measurement.completion_tokens / measurement.turns
+    average_generation_seconds = (
+        measurement.generation_seconds / measurement.turns
+    )
+
+    input_per_dialog = average_input * turns_per_dialog
+    output_per_dialog = average_output * turns_per_dialog
+    generation_seconds_per_dialog = (
+        average_generation_seconds * turns_per_dialog
+    )
+
+    input_cost_per_dialog = (
+        input_per_dialog / 1_000_000 * config.PRICE_INPUT_PER_1M
+    )
+    output_cost_per_dialog = (
+        output_per_dialog / 1_000_000 * config.PRICE_OUTPUT_PER_1M
+    )
+    token_cost_per_dialog = input_cost_per_dialog + output_cost_per_dialog
+
+    def periods(value: float) -> dict:
+        per_day = value * dialogs_per_day
+        return {
+            "per_dialog": value,
+            "per_day": per_day,
+            "per_month": per_day * 30,
+            "per_year": per_day * 365,
+        }
+
+    result = {
+        "input_tokens": periods(input_per_dialog),
+        "output_tokens": periods(output_per_dialog),
+        "generation_seconds": periods(generation_seconds_per_dialog),
+        "input_token_cost": periods(input_cost_per_dialog),
+        "output_token_cost": periods(output_cost_per_dialog),
+        "per_dialog": token_cost_per_dialog,
+        "per_day": token_cost_per_dialog * dialogs_per_day,
+        "per_month": token_cost_per_dialog * dialogs_per_day * 30,
+        "per_year": token_cost_per_dialog * dialogs_per_day * 365,
+    }
+
+    # Не подставляем выдуманную мощность компьютера или тариф электричества.
+    power_watts = getattr(config, "LOCAL_POWER_WATTS", None)
+    electricity_price = getattr(config, "ELECTRICITY_PRICE_PER_KWH", None)
+
+    if power_watts is not None and power_watts > 0:
+        energy_per_dialog = (
+            power_watts * generation_seconds_per_dialog / 3_600_000
+        )
+        result["energy_kwh"] = periods(energy_per_dialog)
+
+        if electricity_price is not None and electricity_price >= 0:
+            result["electricity_cost"] = periods(
+                energy_per_dialog * electricity_price
+            )
+        else:
+            result["electricity_cost"] = None
+    else:
+        result["energy_kwh"] = None
+        result["electricity_cost"] = None
+
+    return result
 
 
-def compare(before: Measurement, after: Measurement,
-            dialogs_per_day: int, turns_per_dialog: int) -> None:
-    """Печать отчёта до/после. Готово, менять не нужно."""
-    tco_before = estimate_tco(before, dialogs_per_day, turns_per_dialog)
-    tco_after = estimate_tco(after, dialogs_per_day, turns_per_dialog)
+def percent_change(old: float, new: float) -> str:
+    """Изменение показателя в процентах."""
+    if old == 0:
+        return "—"
+    return f"{(new - old) / old * 100:+.1f}%"
 
-    def delta(old: float, new: float) -> str:
-        if not old:
-            return "—"
-        return f"{(new - old) / old * 100:+.1f}%"
 
-    print(f"\nСценарий: {dialogs_per_day} диалогов в сутки по {turns_per_dialog} реплик")
-    print(f"Тарифы: вход {config.PRICE_INPUT_PER_1M} ₽ / 1М, "
-          f"выход {config.PRICE_OUTPUT_PER_1M} ₽ / 1М")
-    if not (config.PRICE_INPUT_PER_1M or config.PRICE_OUTPUT_PER_1M):
-        print("ВНИМАНИЕ: тарифы в config.py нулевые — стоимость посчитается как ноль (П8).")
+def print_comparison(
+    before: Measurement,
+    after: Measurement,
+    dialogs_per_day: int,
+    turns_per_dialog: int,
+) -> None:
+    """Напечатать сравнение замеров и прогноз TCO."""
+    old_tco = estimate_tco(before, dialogs_per_day, turns_per_dialog)
+    new_tco = estimate_tco(after, dialogs_per_day, turns_per_dialog)
 
-    print(f"\n{'':<22}{before.label:>16}{after.label:>16}{'изменение':>14}")
+    print("\n" + "=" * 76)
+    print("СРАВНЕНИЕ FINOPS: ДО И ПОСЛЕ ОПТИМИЗАЦИИ")
+    print("=" * 76)
+
+    print(
+        f"Сценарий: {dialogs_per_day} диалогов/сутки, "
+        f"{turns_per_dialog} реплик/диалог"
+    )
+    print(f"Эталонных вопросов в каждом замере: {len(REFERENCE_DIALOG)}")
+    print(f"Метод подсчёта до: {before.token_count_method}")
+    print(f"Метод подсчёта после: {after.token_count_method}")
+
+    print(
+        f"\n{'Показатель':<27}{'До':>15}{'После':>15}{'Изменение':>15}"
+    )
+    print("-" * 72)
+
     rows = [
-        ("токенов на вход", before.prompt_tokens, after.prompt_tokens),
-        ("токенов на выход", before.completion_tokens, after.completion_tokens),
-        ("токенов всего", before.total_tokens, after.total_tokens),
+        ("Реплик", before.turns, after.turns),
+        ("Входные токены", before.prompt_tokens, after.prompt_tokens),
+        ("Выходные токены", before.completion_tokens, after.completion_tokens),
+        ("Всего токенов", before.total_tokens, after.total_tokens),
+        (
+            "Генерация, сек",
+            before.generation_seconds,
+            after.generation_seconds,
+        ),
     ]
-    for name, old, new in rows:
-        print(f"{name:<22}{old:>16,}{new:>16,}{delta(old, new):>14}")
 
-    for key, title in [("per_day", "рублей в сутки"), ("per_month", "рублей в месяц"),
-                       ("per_year", "рублей в год")]:
-        old, new = tco_before[key], tco_after[key]
-        print(f"{title:<22}{old:>16,.2f}{new:>16,.2f}{delta(old, new):>14}")
+    for name, old, new in rows:
+        print(
+            f"{name:<27}{old:>15,.2f}{new:>15,.2f}"
+            f"{percent_change(old, new):>15}"
+        )
+
+    print("\nПРОГНОЗ НА ОДИН ДИАЛОГ")
+    print(
+        f"Входные токены: "
+        f"{old_tco['input_tokens']['per_dialog']:,.1f} → "
+        f"{new_tco['input_tokens']['per_dialog']:,.1f}"
+    )
+    print(
+        f"Выходные токены: "
+        f"{old_tco['output_tokens']['per_dialog']:,.1f} → "
+        f"{new_tco['output_tokens']['per_dialog']:,.1f}"
+    )
+    print(
+        f"Время генерации: "
+        f"{old_tco['generation_seconds']['per_dialog']:.2f} → "
+        f"{new_tco['generation_seconds']['per_dialog']:.2f} сек"
+    )
+
+    print("\nСТОИМОСТЬ ТОКЕНОВ")
+    print(
+        f"Тариф входа: {config.PRICE_INPUT_PER_1M} руб. / 1 млн токенов"
+    )
+    print(
+        f"Тариф выхода: {config.PRICE_OUTPUT_PER_1M} руб. / 1 млн токенов"
+    )
+
+    for key, title in [
+        ("per_dialog", "Один диалог"),
+        ("per_day", "Сутки"),
+        ("per_month", "30 дней"),
+        ("per_year", "365 дней"),
+    ]:
+        print(
+            f"{title:<27}"
+            f"{old_tco[key]:>15,.4f}"
+            f"{new_tco[key]:>15,.4f}"
+            f"{percent_change(old_tco[key], new_tco[key]):>15}"
+        )
+
+    print("\nЭНЕРГОПОТРЕБЛЕНИЕ")
+    if old_tco["energy_kwh"] is None:
+        print(
+            "Не рассчитано: в config.py не задана фактическая "
+            "или оценочная мощность системы."
+        )
+    else:
+        for key, title in [
+            ("per_dialog", "кВт·ч на диалог"),
+            ("per_day", "кВт·ч в сутки"),
+            ("per_month", "кВт·ч за 30 дней"),
+            ("per_year", "кВт·ч за 365 дней"),
+        ]:
+            old = old_tco["energy_kwh"][key]
+            new = new_tco["energy_kwh"][key]
+            print(
+                f"{title:<27}{old:>15,.6f}{new:>15,.6f}"
+                f"{percent_change(old, new):>15}"
+            )
+
+    if old_tco["electricity_cost"] is None:
+        print("Денежная стоимость электричества не рассчитана: тариф неизвестен.")
+
+    print("\nДопущение: средний расход трёх измеренных реплик")
+    print("экстраполируется на восемь реплик каждого расчётного диалога.")
+    print("Фактический расход входных токенов зависит от длины истории.")
+    print("=" * 76)
 
 
 if __name__ == "__main__":
-    # TODO (П8): подставьте сценарий, который задал преподаватель
-    DIALOGS_PER_DAY = 500
-    TURNS_PER_DIALOG = 8
-
     if "--reset" in sys.argv:
         BASELINE.unlink(missing_ok=True)
-        print("Замер «до» сброшен. Следующий прогон снимет его заново.")
+        print("Базовый замер удалён. Следующий запуск выполнит замер «до».")
         raise SystemExit(0)
 
     baseline = load_baseline()
 
     if baseline is None:
-        baseline = measure_dialog("до")
-        save_baseline(baseline)
-        print(f"Замер «до»: {baseline.turns} реплик, "
-              f"{baseline.prompt_tokens:,} на вход, {baseline.completion_tokens:,} на выход")
-        print(f"Сохранён в {BASELINE.name}.")
-        print("Проведите одну оптимизацию и запустите finops.py снова — "
-              "он снимет замер «после» и напечатает сравнение.")
+        print("Выполняется базовый замер «до»...")
+        measurement = measure_dialog("до")
+        save_baseline(measurement)
+
+        print("\nБазовый замер сохранён.")
+        print(f"Реплик: {measurement.turns}")
+        print(f"Входные токены: {measurement.prompt_tokens:,}")
+        print(f"Выходные токены: {measurement.completion_tokens:,}")
+        print(f"Всего токенов: {measurement.total_tokens:,}")
+        print(f"Время генерации: {measurement.generation_seconds:.2f} сек")
+        print(f"Метод подсчёта: {measurement.token_count_method}")
+        print(f"Файл: {BASELINE}")
+
+        print(
+            "\nТеперь выполните оптимизацию MEMORY_WINDOW "
+            "и запустите finops.py повторно."
+        )
+
     else:
+        print("Выполняется замер «после»...")
         after = measure_dialog("после")
-        compare(baseline, after, DIALOGS_PER_DAY, TURNS_PER_DIALOG)
-        print("\nЧтобы начать замеры заново: python finops.py --reset")
+        print_comparison(
+            baseline,
+            after,
+            DIALOGS_PER_DAY,
+            TURNS_PER_DIALOG,
+        )
+
+        print("\nЧтобы повторить эксперимент с нуля:")
+        print("py -3.11 finops.py --reset")

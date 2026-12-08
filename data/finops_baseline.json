@@ -1,0 +1,8 @@
+{
+  "label": "до",
+  "turns": 3,
+  "prompt_tokens": 6177,
+  "completion_tokens": 117,
+  "generation_seconds": 269.9124123,
+  "token_count_method": "ollama_exact"
+}

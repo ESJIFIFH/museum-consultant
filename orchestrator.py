@@ -7,10 +7,16 @@ orchestrator.py — ядро системы: конечный автомат, п
   2. Настроены INTENT_TO_ROLE и TRANSITIONS.
   3. Реализовано детерминированное определение интента.
 
-Сквозной ответ будет реализован на П4.
+Практика 7:
+  4. Добавлена проверка запросов через guardrails.
+
+Практика 8:
+  5. Добавлен раздельный учёт входных и выходных токенов.
+  6. Для Ollama сохраняются реальные счётчики API и время инференса.
 """
 
 import logging
+from pathlib import Path
 
 import guardrails
 import memory
@@ -18,7 +24,6 @@ import prompts
 from contracts import Chunk
 from llm_client import build_client
 from mcp_client import MCPTools
-from pathlib import Path
 
 log = logging.getLogger(__name__)
 
@@ -31,7 +36,6 @@ BLOCKED_REPLY = (
 class Orchestrator:
     """Оркестратор ролей на конечном автомате."""
 
-    # Роли с разными зонами ответственности.
     ROLES: dict[str, dict] = {
         "analyst": {
             "description": (
@@ -70,16 +74,12 @@ class Orchestrator:
     INITIAL_ROLE = "analyst"
     FALLBACK_ROLE = "analyst"
 
-    # Граф разрешённых переходов между ролями.
-    # Повторный переход verifier -> verifier запрещён.
-    # Повторный переход clarifier -> clarifier запрещён.
     TRANSITIONS: dict[str, set[str]] = {
         "analyst": {"analyst", "verifier", "clarifier"},
         "verifier": {"analyst", "clarifier"},
         "clarifier": {"analyst", "verifier"},
     }
 
-    # Интенты не совпадают с названиями ролей.
     INTENT_TO_ROLE: dict[str, str] = {
         "question": "analyst",
         "verify": "verifier",
@@ -88,11 +88,15 @@ class Orchestrator:
 
     def __init__(self):
         self.tools = MCPTools(
-    server_script=str(Path(__file__).parent / "mcp_proxy_server.py"),
-    timeout=240.0,
-)
+            server_script=str(
+                Path(__file__).parent / "mcp_proxy_server.py"
+            ),
+            timeout=240.0,
+        )
+
         self.llm = build_client()
         memory.create_schema()
+
         self._state: dict[str, str] = {}
         self._context: dict[str, list[Chunk]] = {}
         self.usage: list[dict] = []
@@ -110,7 +114,6 @@ class Orchestrator:
 
         low = " ".join(text.lower().split())
 
-        # Запросы на проверку и подтверждение фактов.
         verify_words = (
             "перепроверь",
             "перепроверьте",
@@ -132,7 +135,6 @@ class Orchestrator:
         if any(word in low for word in verify_words):
             return "verify"
 
-        # Запросы на уточнение музейного предмета.
         clarify_words = (
             "помоги определить предмет",
             "помогите определить предмет",
@@ -152,14 +154,20 @@ class Orchestrator:
         if any(word in low for word in clarify_words):
             return "clarify"
 
-        # Все остальные запросы обрабатываются аналитиком.
         return "question"
 
     def route(self, session_id: str, intent: str) -> str:
         """Переводит автомат в новое состояние и возвращает активную роль."""
 
-        current = self._state.get(session_id, self.INITIAL_ROLE)
-        target = self.INTENT_TO_ROLE.get(intent, self.FALLBACK_ROLE)
+        current = self._state.get(
+            session_id,
+            self.INITIAL_ROLE,
+        )
+
+        target = self.INTENT_TO_ROLE.get(
+            intent,
+            self.FALLBACK_ROLE,
+        )
 
         allowed = self.TRANSITIONS.get(
             current,
@@ -193,21 +201,27 @@ class Orchestrator:
     def handle(self, session_id: str, text: str) -> str:
         """
         Единственная точка входа.
-        Конвейер: guardrail -> память -> интент -> роль -> поиск через MCP ->
-        сборка промпта -> LLM -> память -> ответ.
+
+        Конвейер:
+        guardrail -> память -> интент -> роль -> поиск через MCP ->
+        сборка промпта -> LLM -> учёт токенов -> память -> ответ.
         """
 
+        # Проверка безопасности.
         verdict = guardrails.check(text)
 
         if not verdict.allowed:
             guardrails.log_attempt(session_id, text, verdict)
+
             log.warning(
                 "Сессия %s: запрос заблокирован (%s)",
                 session_id,
                 verdict.reason,
             )
+
             return BLOCKED_REPLY
 
+        # Определение роли.
         previous_role = self._state.get(
             session_id,
             self.INITIAL_ROLE,
@@ -217,7 +231,7 @@ class Orchestrator:
         role = self.route(session_id, intent)
         role_config = self.ROLES[role]
 
-        # Поиск выполняется через MCP-клиент.
+        # Поиск через MCP.
         filters = role_config.get("filters") or {}
 
         if filters:
@@ -240,11 +254,12 @@ class Orchestrator:
 
         self._context[session_id] = chunks
 
+        # Получение истории до сохранения нового сообщения.
         history = memory.window(session_id)
 
-        # Сохраняем сообщение пользователя после чтения истории.
         memory.save(session_id, "user", text)
 
+        # Сборка промпта.
         messages = prompts.build_messages(
             role,
             text,
@@ -253,7 +268,10 @@ class Orchestrator:
         )
 
         prompt_size = self.llm.count_tokens(
-            "\n".join(m["content"] for m in messages)
+            "\n".join(
+                message["content"]
+                for message in messages
+            )
         )
 
         log.info(
@@ -264,22 +282,62 @@ class Orchestrator:
             prompt_size,
         )
 
+        # Вызов языковой модели.
         answer = self.llm.generate(
             messages,
             temperature=role_config["temperature"],
         )
 
-        # Раздельный учёт входных и выходных токенов.
-        self.usage.append(
-            {
-                "session_id": session_id,
-                "role": role,
-                "prompt_tokens": prompt_size,
-                "completion_tokens": self.llm.count_tokens(answer),
-            }
+        # Получение статистики конкретного запроса.
+        usage = getattr(self.llm, "last_usage", {}) or {}
+
+        prompt_tokens = usage.get("prompt_tokens")
+        completion_tokens = usage.get("completion_tokens")
+
+        exact_usage = (
+            prompt_tokens is not None
+            and completion_tokens is not None
         )
 
+        # Резервная оценка для GigaChat и других клиентов.
+        if prompt_tokens is None:
+            prompt_tokens = prompt_size
+
+        if completion_tokens is None:
+            completion_tokens = self.llm.count_tokens(answer)
+
+        # Сохраняем раздельные показатели.
+        usage_record = {
+            "session_id": session_id,
+            "role": role,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_duration_ns": usage.get("total_duration_ns"),
+            "prompt_eval_duration_ns": usage.get(
+                "prompt_eval_duration_ns"
+            ),
+            "eval_duration_ns": usage.get(
+                "eval_duration_ns"
+            ),
+            "token_count_method": (
+                "ollama_exact"
+                if exact_usage
+                else "approx_chars_div_3"
+            ),
+        }
+
+        self.usage.append(usage_record)
+
+        log.info(
+            "Учёт токенов: вход %d, выход %d, метод %s",
+            prompt_tokens,
+            completion_tokens,
+            usage_record["token_count_method"],
+        )
+
+        # Сохранение ответа в историю.
         memory.save(session_id, "assistant", answer)
+
         return answer
 
     def reset(self, session_id: str) -> None:
